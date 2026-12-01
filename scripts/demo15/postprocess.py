@@ -16,9 +16,10 @@ from .rings import RingTracker
 
 
 class ContactRefiner:
-    def __init__(self, video, cache, root, device):
-        self.video=video;self.cache=Path(cache);self.root=Path(root);self.device=device
-        self.parser=None;self.frames={};self.masks=None
+    def __init__(self, video, cache, root, device, *, frame_at=None, mask_at=None, parser=None):
+        self.video=video;self.cache=Path(cache) if cache is not None else None;self.root=Path(root);self.device=device
+        self.frame_at=frame_at;self.mask_at=mask_at
+        self.parser=parser;self.frames={};self.masks=None
         self.seconds=0.;self.calls=0;self.parser_inferences=0;self.reuses=0
 
     def refine(self, row):
@@ -27,21 +28,28 @@ class ContactRefiner:
             self.reuses+=1
             return copy.deepcopy(self.frames[n])
         started=time.perf_counter()
-        if self.masks is None:
-            with np.load(self.cache/'athlete_masks.npz',allow_pickle=False) as archive:
-                self.masks=archive['masks'];self.shape=tuple(archive['image_shape'])
-                self.valid=archive['valid']
-        if not self.valid[n]:return copy.deepcopy(row['feet'])
+        if self.mask_at is None:
+            if self.masks is None:
+                with np.load(self.cache/'athlete_masks.npz',allow_pickle=False) as archive:
+                    self.masks=archive['masks'];self.shape=tuple(archive['image_shape'])
+                    self.valid=archive['valid']
+            if not self.valid[n]:return copy.deepcopy(row['feet'])
+            mask=np.unpackbits(self.masks[n],count=int(np.prod(self.shape))).reshape(self.shape).astype(bool)
+        else:
+            mask=self.mask_at(n)
+            if mask is None:return copy.deepcopy(row['feet'])
         if self.parser is None:
             self.parser=SCHPParser(self.root/'third_party/Self-Correction-Human-Parsing',
                                    self.root/'models/exp-schp-201908261155-lip.pth',device=self.device)
-        cap=cv2.VideoCapture(str(self.video));frame=None
-        try:
-            for _ in range(n+1):
-                ok,frame=cap.read()
-                if not ok:raise RuntimeError('按需鞋底精修解码失败')
-        finally:cap.release()
-        mask=np.unpackbits(self.masks[n],count=int(np.prod(self.shape))).reshape(self.shape).astype(bool)
+        if self.frame_at is None:
+            cap=cv2.VideoCapture(str(self.video));frame=None
+            try:
+                for _ in range(n+1):
+                    ok,frame=cap.read()
+                    if not ok:raise RuntimeError('按需鞋底精修解码失败')
+            finally:cap.release()
+        else:
+            frame=self.frame_at(n)
         person=Instance(1,1.,row['person_bbox'],mask,0)
         fine=shoe_observations(parse_athlete(frame,person,self.parser,refine=True))
         feet=copy.deepcopy(row['feet'])
@@ -51,15 +59,19 @@ class ContactRefiner:
         return copy.deepcopy(feet)
 
 
-def full_target(video, rows, frame_id):
-    tracker=TargetTracker();cap=cv2.VideoCapture(str(video))
+def full_target(video, rows, frame_id, *, frame_at=None):
+    tracker=TargetTracker();cap=cv2.VideoCapture(str(video)) if frame_at is None else None
     rings=RingTracker()
     target=rows[frame_id]['target']
     try:
-        for i in range(frame_id+1):
-            ok,frame=cap.read()
-            if not ok:raise RuntimeError('触地帧靶盘复核解码失败')
-            if i>=max(0,frame_id-6):
+        start=max(0,frame_id-6)
+        for i in range(0 if cap is not None else start,frame_id+1):
+            if cap is not None:
+                ok,frame=cap.read()
+                if not ok:raise RuntimeError('触地帧靶盘复核解码失败')
+            else:
+                frame=frame_at(i)
+            if i>=start:
                 target=tracker.update(frame,i,rows[i]['timestamp'])
                 excluded=np.zeros(frame.shape[:2],np.uint8)
                 box=rows[i].get('person_bbox')
@@ -70,16 +82,19 @@ def full_target(video, rows, frame_id):
                 preview_model=rows[i]['target'].get('ring_model',{})
                 target['ring_model']=(model if model.get('status')=='fitted' else preview_model)
 
-    finally:cap.release()
+    finally:
+        if cap is not None:cap.release()
     return target
 
 
-def analyze_modes(video, rows, config, modes, cache, root, device='mps', shortcut=True):
+def analyze_modes(video, rows, config, modes, cache, root, device='mps', shortcut=True, *,
+                  frame_at=None, mask_at=None, parser=None, estimates=None):
     started=time.perf_counter()
     # Estimate all modes from exactly the same coarse evidence. Precision is
     # computed afterwards and cannot leak into another mode's event selection.
-    results={mode:estimate(rows,mode,config) for mode in modes}
-    refiner=ContactRefiner(video,cache,root,device)
+    results={mode:estimate(rows,mode,config) if estimates is None else copy.deepcopy(estimates[mode])
+             for mode in modes}
+    refiner=ContactRefiner(video,cache,root,device,frame_at=frame_at,mask_at=mask_at,parser=parser)
     targets={};ring_seconds=0.;ring_calls=0;skipped=0
     rendered=copy.deepcopy(rows)
     for mode,result in results.items():
@@ -112,7 +127,8 @@ def analyze_modes(video, rows, config, modes, cache, root, device='mps', shortcu
                 event['target_evidence']=row['target'];event['target_region']='outside'
             else:
                 if n not in targets:
-                    tic=time.perf_counter();targets[n]=full_target(video,rows,n)
+                    tic=time.perf_counter()
+                    targets[n]=full_target(video,rows,n,frame_at=frame_at) if frame_at else full_target(video,rows,n)
                     ring_seconds+=time.perf_counter()-tic;ring_calls+=1
                 event['target_evidence']=targets[n]
                 rendered[n]['target']['ring_model']=targets[n].get('ring_model',{})

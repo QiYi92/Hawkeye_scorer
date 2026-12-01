@@ -15,6 +15,8 @@ import sys
 调试并冻结参数=False  # 需要批量目录，且仅用 video18–video23 调参q
 冻结参数文件='configs/demo15_contact.json'  # 调试并冻结参数开启时自动忽略
 复用证据目录=None
+开启视频推送=False  # 导出后循环推送，Ctrl+C 停止；批量时推送最后一段
+视频流地址='rtsp://117.141.22.232:8554/live/spl-h265-demo15-check'
 脱靶短路=True  # 明确脱靶后跳过鞋底精修与靶环计算
 
 if __name__=='__main__':
@@ -29,6 +31,7 @@ if __name__=='__main__':
     from run_demo15 import main
     参数=['--mode',深度模式,'--device',推理设备,'--display-scale',str(预览缩放)]
     参数+=['--video-dir',批量目录] if 批量目录 else ['--video',输入视频]
+    if 开启视频推送:参数+=['--push-rtsp','--rtsp-url',视频流地址]
     if not 脱靶短路:参数+=['--no-miss-shortcut']
     if 关闭深度:参数+=['--no-depth']
     if not 显示预览:参数+=['--no-preview']

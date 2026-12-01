@@ -8,6 +8,7 @@ import itertools
 import sys
 import time
 import cv2
+from push_demo15_rtsp import DEFAULT_URL, check_dependencies, PushSession
 from demo15.core import ContactConfig, MODES, estimate
 from demo15.extraction import extract, load_cache, save_json, digest, StaleEvidenceError
 from demo15.references import load_reference, evaluate
@@ -54,7 +55,10 @@ def parse_args(argv=None):
     p.add_argument('--config',help='加载已冻结的 ContactConfig JSON')
     p.add_argument('--no-miss-shortcut',action='store_true',help='关闭脱靶计算短路，用于耗时对照')
     p.add_argument('--no-export',action='store_true',help='只输出数据与评估，用于参数实验')
+    p.add_argument('--push-rtsp',action='store_true',help='导出后循环推送预测视频，Ctrl+C 停止')
+    p.add_argument('--rtsp-url',default=DEFAULT_URL)
     args=p.parse_args(argv)
+    if args.push_rtsp and args.no_export:p.error('推送视频不能与 --no-export 同时使用')
     if args.no_depth:args.mode='visual'
     if args.max_frames<0 or args.display_scale<=0:p.error('最大帧数不可负，显示缩放必须为正')
     if args.tune and (not (args.video_dir or args.videos) or args.max_frames or args.config):p.error('调参要求完整目录模式，且不能同时指定 config')
@@ -132,6 +136,20 @@ def report(root,records,config):
 
 
 def run(args):
+    args._push_session=None
+    if args.push_rtsp:check_dependencies(args.rtsp_url)
+    try:
+        output=_run(args)
+        if args.push_rtsp:
+            if args._push_session is None:
+                args._push_session=PushSession(args._last_overlay,args.rtsp_url)
+            args._push_session.wait()
+        return output
+    finally:
+        if args._push_session is not None:args._push_session.stop()
+
+
+def _run(args):
     output=resolve(args.output) if args.output else ROOT/'output'/f'demo15_{datetime.now():%Y%m%d_%H%M%S_%f}'
     if output.exists() and any(output.iterdir()):raise ValueError('输出必须是新目录或空目录，避免覆盖历史结果')
     output.mkdir(parents=True,exist_ok=True)
@@ -147,7 +165,7 @@ def run(args):
     config_path=resolve(args.config) if args.config else (ROOT/'configs/demo15_contact.json' if not args.tune else None)
     config=ContactConfig(**json.loads(config_path.read_text())) if config_path and config_path.exists() else ContactConfig()
     if args.config and not config_path.exists():raise ValueError(f'冻结参数文件不存在：{config_path}')
-    manifest=dict(arguments=vars(args),initial_contact_config=config.to_dict(),config_source=str(config_path) if config_path and config_path.exists() else 'built_in_defaults',code_sha256={p.name:digest(p) for p in [Path(__file__),*sorted((ROOT/'scripts/demo15').glob('*.py'))]},reference_access='evaluation_only',development_videos=[v+'.mp4' for v in DEVELOPMENT])
+    manifest=dict(arguments={k:v for k,v in vars(args).items() if not k.startswith('_')},initial_contact_config=config.to_dict(),config_source=str(config_path) if config_path and config_path.exists() else 'built_in_defaults',code_sha256={p.name:digest(p) for p in [Path(__file__),*sorted((ROOT/'scripts/demo15').glob('*.py'))]},reference_access='evaluation_only',development_videos=[v+'.mp4' for v in DEVELOPMENT])
     save_json(output/'run.json',manifest)
     records=[];development=[];actual_caches={};actual_metadata={}
     for video in videos:
@@ -252,12 +270,19 @@ def process(video,target,rows,meta,ref,config,args,cache):
     contact_grid(video,target,display_rows,chosen,ref)
     if not args.no_export:export(video,target,display_rows,meta,chosen,ref,depth_path,depth_result=depth_result)
     else:save_json(target/'first_contact.json',chosen)
+    if args.push_rtsp:
+        args._last_overlay=target/'video_overlay.mp4'
+        if not args.video_dir and not args.videos:
+            args._push_session=PushSession(args._last_overlay,args.rtsp_url)
     if not args.no_preview and not args.video_dir and not args.videos:preview(video,target,display_rows,chosen,ref,depth_path,args.display_scale,show_depth=not args.no_depth_view,depth_result=depth_result)
     return records
 
 
 def main(argv=None):
     try:run(parse_args(argv))
+    except KeyboardInterrupt:
+        cv2.destroyAllWindows()
+        print('\nDemo15：已停止。',flush=True);return 0
     except (ValueError,RuntimeError,OSError) as error:
         print(f'Demo15 失败：{error}',file=sys.stderr);return 1
     return 0

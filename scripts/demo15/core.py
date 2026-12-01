@@ -65,19 +65,33 @@ def background_reference(depths, exclusions, grounds, stable):
     return reference, reliable, scales
 
 
+def prepare_depth_features(observations, depths, exclusions, grounds):
+    """Fit scene depth once per registered segment, independently of shoe evidence."""
+    groups = {}
+    for index, row in enumerate(observations):
+        groups.setdefault(row.get('camera_segment', 0), []).append(index)
+    prepared = [None] * len(observations)
+    largest = (0, None)
+    for segment in sorted(groups):
+        indices = groups[segment]
+        if len(groups) == 1:
+            ref, reliable, scales = _segment_depth_features(observations, depths, exclusions, grounds)
+        else:
+            ref, reliable, scales = _segment_depth_features(
+                [observations[i] for i in indices], depths[indices], exclusions[indices], grounds[indices])
+        for index, scale in zip(indices, scales, strict=True):
+            prepared[index] = (ref, reliable, scale)
+        if len(indices) > largest[0]:
+            largest = (len(indices), (ref, reliable))
+    return prepared, largest[1]
+
+
 def add_depth_features(observations, depths, exclusions, grounds):
-    # Registration gaps start independent reference systems. Never combine
-    # their depth pixels as if they shared a known camera transform.
-    segments = sorted(set(o.get('camera_segment', 0) for o in observations))
-    if len(segments) > 1:
-        largest = (0, None)
-        for segment in segments:
-            indices = [i for i,o in enumerate(observations) if o.get('camera_segment',0)==segment]
-            result = _segment_depth_features([observations[i] for i in indices],
-                                             depths[indices], exclusions[indices], grounds[indices])
-            if len(indices)>largest[0]:largest=(len(indices),result)
-        return largest[1]
-    return _segment_depth_features(observations, depths, exclusions, grounds)
+    prepared, main = prepare_depth_features(observations, depths, exclusions, grounds)
+    for row, ground in zip(observations, prepared, strict=True):
+        row['depth_scale'] = ground[2]
+        apply_frame_depth(row, ground)
+    return main
 
 
 def _segment_depth_features(observations, depths, exclusions, grounds):
@@ -90,32 +104,31 @@ def _segment_depth_features(observations, depths, exclusions, grounds):
         warped.append(cv2.warpPerspective(depths[i],transform,(dw,dh),flags=cv2.INTER_LINEAR,borderValue=float('nan')))
         warped_exclusions.append(cv2.warpPerspective(exclusions[i].astype(np.uint8),transform,(dw,dh),flags=cv2.INTER_NEAREST,borderValue=1)>0)
         warped_grounds.append(cv2.warpPerspective(grounds[i].astype(np.uint8),transform,(dw,dh),flags=cv2.INTER_NEAREST)>0)
-    ref, reliable, scales = background_reference(np.asarray(warped),np.asarray(warped_exclusions),np.asarray(warped_grounds),stable)
-    dh, dw = ref.shape
-    for i, o in enumerate(observations):
-        h, w = o['image_size'][1], o['image_size'][0]
-        o['depth_scale'] = scales[i]
-        for foot in o['feet']:
-            x, y = foot['point']
-            mapped=np.linalg.inv(np.asarray(o['camera_transform']))@np.array([x,y,1.])
-            u,v=round(mapped[0]/mapped[2]*dw/w),round(mapped[1]/mapped[2]*dh/h)
-            scale = scales[i]
-            inside=0<=u<dw and 0<=v<dh
-            # The shoe occludes terrain in the current frame. Ground validity
-            # must come from visible background frames, not from current shoe
-            # appearance. A tiny robust patch tolerates printed-line holes.
-            patch=ref[max(0,v-1):min(dh,v+2),max(0,u-1):min(dw,u+2)] if inside else np.array([])
-            ok=reliable[max(0,v-1):min(dh,v+2),max(0,u-1):min(dw,u+2)] if inside else np.array([],bool)
-            valid = bool(inside and ok.sum()>=3 and scale is not None)
-            ground_depth=float(np.median(patch[ok])) if valid else None
-            foot['ground_valid'] = valid
-            foot['depth_residual'] = None
-            foot['shoe_depth'] = foot.get('shoe_depth')
-            foot['ground_depth'] = ground_depth
-            if valid and foot['shoe_depth'] is not None and foot['shoe_depth'] > 0:
-                foot['depth_residual'] = float(abs(np.log(foot['shoe_depth']/scale/ground_depth)))
-    return ref, reliable
+    return background_reference(np.asarray(warped), np.asarray(warped_exclusions), np.asarray(warped_grounds), stable)
 
+
+def apply_frame_depth(o, ground):
+    ref, reliable, scale = ground
+    dh, dw = ref.shape
+    w, h = o['image_size']
+    for foot in o['feet']:
+        x, y = foot['point']
+        mapped=np.linalg.inv(np.asarray(o['camera_transform']))@np.array([x,y,1.])
+        u,v=round(mapped[0]/mapped[2]*dw/w),round(mapped[1]/mapped[2]*dh/h)
+        inside=0<=u<dw and 0<=v<dh
+        # The shoe occludes terrain in the current frame. Ground validity
+        # must come from visible background frames, not from current shoe
+        # appearance. A tiny robust patch tolerates printed-line holes.
+        patch=ref[max(0,v-1):min(dh,v+2),max(0,u-1):min(dw,u+2)] if inside else np.array([])
+        ok=reliable[max(0,v-1):min(dh,v+2),max(0,u-1):min(dw,u+2)] if inside else np.array([],bool)
+        valid = bool(inside and ok.sum()>=3 and scale is not None)
+        ground_depth=float(np.median(patch[ok])) if valid else None
+        foot['ground_valid'] = valid
+        foot['depth_residual'] = None
+        foot['shoe_depth'] = foot.get('shoe_depth')
+        foot['ground_depth'] = ground_depth
+        if valid and foot['shoe_depth'] is not None and foot['shoe_depth'] > 0:
+            foot['depth_residual'] = float(abs(np.log(foot['shoe_depth']/scale/ground_depth)))
 
 def nearest_foot(observation, anchor, max_distance=120.):
     if observation.get('parts_source','inferred')!='inferred' or not observation['camera_stable']:
@@ -127,12 +140,13 @@ def nearest_foot(observation, anchor, max_distance=120.):
     return f if np.linalg.norm(np.asarray(f['point'])-anchor) <= max_distance else None
 
 
-def estimate(observations, mode='fusion', config=None):
+def estimate(observations, mode='fusion', config=None, *, contact_window=None):
     """First supported descent break of one observed shoe, in background space.
 
     Confirmation can look ahead, but the returned point is always an observed
     sole at the beginning of support. Depth remains an independent comparison
     mode; noisy depth cannot veto a well observed visual support transition.
+    The optional contact window limits candidate onsets while keeping surrounding evidence.
     """
     if mode not in MODES:raise ValueError(mode)
     cfg=config or ContactConfig()
@@ -148,6 +162,8 @@ def estimate(observations, mode='fusion', config=None):
     for track_id, track in tracks.items():
         for j,(row,foot) in enumerate(track):
             t=row['timestamp'];scale=row['image_size'][1]/720
+            if contact_window is not None and not contact_window[0] <= t <= contact_window[1]:
+                continue
             before=[item for item in track[max(0,j-12):j+1] if 0<=t-item[0]['timestamp']<=.30]
             after=[item for item in track[j:j+12] if 0<=item[0]['timestamp']-t<=max(cfg.support_seconds,.10)+1e-6]
             if len(before)<3 or len(after)<3:continue

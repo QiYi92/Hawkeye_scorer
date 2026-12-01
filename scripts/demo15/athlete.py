@@ -4,12 +4,15 @@ Detector identities and temporary 960px detections are associated before any
 landing role is assigned. No image-entry height or target-center prior is used.
 """
 from dataclasses import dataclass
+from collections import deque
 
 import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from demo13.tracking import box_iou
+
+APPROACH_SECONDS = .8
 
 
 @dataclass(frozen=True)
@@ -93,29 +96,59 @@ def candidate_sequences(detections, legacy, image_size, config=None):
     return streams,profiles
 
 
-def choose_landing_athlete(trajectories, config, actor_config=None):
+def seated_box(box, config):
+    return (box[2]-box[0])/max(1., box[3]-box[1]) >= config.seated_aspect
+
+
+def body_descends(boxes):
+    if len(boxes) < 3:
+        return False
+    first, last = boxes[0], boxes[-1]
+    descent = (last[1]+last[3])/2 - (first[1]+first[3])/2
+    return descent >= .1*float(np.median([box[3]-box[1] for box in boxes]))
+
+
+def approach_frames(sequence, timestamps, start, end, config=None):
+    """Frame indices that can pass the role gate with suitable shoe evidence."""
+    config = config or AthleteConfig()
+    prior = deque()
+    for index, (time, item) in enumerate(zip(timestamps, sequence)):
+        if item is None:
+            continue
+        while prior and time-prior[0][0] > APPROACH_SECONDS:
+            prior.popleft()
+        if start <= time < end and len(prior) >= 3:
+            boxes = [box for _, box in prior]
+            seated = sum(seated_box(box, config) for box in boxes) >= 3
+            if seated or body_descends(boxes):
+                yield index, seated
+        prior.append((time, item['bbox']))
+
+
+def has_approach_geometry(sequence, timestamps, start, end, config=None):
+    """Skip shoe inference only if even perfect shoe evidence could not pass the role rule."""
+    return next(approach_frames(sequence, timestamps, start, end, config), None) is not None
+
+
+def choose_landing_athlete(trajectories, config, actor_config=None, *, estimates=None):
     from .core import estimate
     cfg=actor_config or AthleteConfig();eligible=[];diagnostics=[]
     for key,rows in trajectories.items():
-        result=estimate(rows,'fusion',config)
+        result=estimate(rows,'fusion',config) if estimates is None else estimates[key]
         event=result.get('event');prior=[]
         if event:
-            prior=[row for row in rows if 0<event['timestamp']-row['timestamp']<=.8 and row.get('person_bbox')]
+            prior=[row for row in rows if 0<event['timestamp']-row['timestamp']<=APPROACH_SECONDS and row.get('person_bbox')]
         seated_frames=[]
         for row in prior:
             box=row['person_bbox'];height=max(1.,box[3]-box[1]);cx=(box[0]+box[2])/2
-            if ((box[2]-box[0])/height>=cfg.seated_aspect and
+            if (seated_box(box, cfg) and
                     any(abs(f['point'][0]-cx)>=height*.2 for f in row['feet'])):
                 seated_frames.append(row['frame_id'])
         seated=len(seated_frames)>=3
         separating=[row for row in prior if any(f.get('depth_residual') is not None and
             f['depth_residual']>=config.separation for f in row['feet'])]
         separation=len(separating)>=3
-        body_descent=False
-        if len(prior)>=3:
-            centers=[(row['person_bbox'][1]+row['person_bbox'][3])/2 for row in prior]
-            heights=[row['person_bbox'][3]-row['person_bbox'][1] for row in prior]
-            body_descent=centers[-1]-centers[0]>=.1*float(np.median(heights))
+        body_descent=body_descends([row['person_bbox'] for row in prior])
         strong=key=='descent'
         # A walker can have step transitions, but that alone never creates a
         # new low-approach landing role. Sitting/airborne approach is required.

@@ -55,8 +55,7 @@ class SCHPParser:
         self.model.load_state_dict({k.removeprefix("module."): v for k, v in state.items()})
         self.model.to(device).eval()
 
-    def parse(self, crop):
-        t = self.torch
+    def _prepare(self, crop):
         h, w = crop.shape[:2]
         center = np.array([(w - 1) / 2, (h - 1) / 2], np.float32)
         scale = np.full(2, max(w - 1, h - 1, 1), np.float32)
@@ -64,16 +63,34 @@ class SCHPParser:
         warped = cv2.warpAffine(crop, self.affine(center, scale, 0, size), tuple(size))
         # Upstream SCHP preprocessing intentionally keeps OpenCV BGR channel order.
         arr = (warped.astype(np.float32) / 255 - [.406, .456, .485]) / [.225, .224, .229]
-        tensor = t.from_numpy(arr.astype(np.float32).transpose(2, 0, 1)).unsqueeze(0).to(self.device)
-        with t.inference_mode():
-            output = self.model(tensor)[0][-1]
-            logits = t.nn.functional.interpolate(output, size=size, mode="bilinear", align_corners=True)[0]
+        tensor = self.torch.from_numpy(arr.astype(np.float32).transpose(2, 0, 1))
+        return tensor, (center, scale, w, h, size)
+
+    def _labels(self, logits, geometry):
+        center, scale, w, h, size = geometry
         original = self.restore(logits.permute(1, 2, 0).cpu().numpy(), center, scale, w, h, input_size=size)
         lip = original.argmax(2)
         labels = np.zeros((h, w), np.uint8)
         labels[np.isin(lip, [8, 9, 16, 17])] = 1
         labels[np.isin(lip, [18, 19])] = 2
         return labels
+
+    def parse(self, crop):
+        tensor, geometry = self._prepare(crop)
+        t = self.torch
+        with t.inference_mode():
+            output = self.model(tensor.unsqueeze(0).to(self.device))[0][-1]
+            logits = t.nn.functional.interpolate(output, size=geometry[-1], mode="bilinear", align_corners=True)[0]
+        return self._labels(logits, geometry)
+
+    def parse_batch(self, crops):
+        prepared = [self._prepare(crop) for crop in crops]
+        t = self.torch
+        with t.inference_mode():
+            tensor = t.stack([item[0] for item in prepared]).to(self.device, memory_format=t.channels_last)
+            output = self.model(tensor)[0][-1]
+            logits = t.nn.functional.interpolate(output, size=prepared[0][1][-1], mode="bilinear", align_corners=True)
+        return [self._labels(value, item[1]) for value, item in zip(logits, prepared, strict=True)]
 
 
 def propagate_labels(previous_gray, current_gray, labels):

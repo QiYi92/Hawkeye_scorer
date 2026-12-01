@@ -11,8 +11,9 @@ from demo13.tracking import YoloSegmenter, DescendingAthleteTrack, Instance, box
 from demo13.parsing import SCHPParser
 from demo14.tracker import TargetTracker, Config, paper_region
 from .references import timestamp
-from .core import aligned_depth, add_depth_features, _segment_depth_features, background_reference
-from .evidence import (CameraRegistration, pack_instance, unpack_instance, complete_athlete_track,
+from .core import (aligned_depth, add_depth_features, _segment_depth_features, background_reference,
+                   prepare_depth_features, apply_frame_depth)
+from .evidence import (CameraRegistration, pack_instance, unpack_instance, complete_athlete_track, athlete_crop,
                        parse_athlete, shoe_observations, associate_feet)
 from .evidence import shoe_appearance, MAX_SHOE_FRAME_GAP
 from .recovery import ShoeRecovery
@@ -22,6 +23,21 @@ from .athlete import CandidateAssociator, AthleteConfig, candidate_sequences, ch
 from .core import ContactConfig
 
 EVIDENCE_VERSION = 8
+# These versions produce the same offline evidence across the frame-source and progress changes.
+PRE_FRAME_SOURCE_DIGEST = 'ab618e267a49b2e96866788a4c555633946ebe87f218722328f43a4488486023'
+PRE_PROGRESS_DIGEST = '0302eb00c316f4770819b5490c07dd89bdb2cfb5f544eea282798c85fce9e71b'
+PRE_GEOMETRY_HELPER_DIGEST = '477d67a46064799efd65f84822731d923ccdf3379d674dafbdfbd429ccf51427'
+PRE_CANDIDATE_FILTER = {
+    'extraction.py': '556b8b7ac6b67288653d6f127a65cbb42e01173d7c5f93efdff8c423de47d3ed',
+    'athlete.py': '2c8219879ac48a99ffc4c63f17ee7b0b68dec556c03e1989637ab3c4245ee7b0',
+    'depth_features': '4ca48ff71ca4dd5c1eca997a972d4f1d36e544402ddf673b589c28e09f9f27a6',
+}
+PRE_LIVE_OPTIMIZATION = {
+    'extraction.py': '11037f1be2d407a7cac8b29e0db7979d6ca224ccfaedcaf6fa5eb368a681d0ff',
+    'athlete.py': 'bc8822b395a6ebf165b873542b12979baf1bb25054b88cc7860f29558a31c2c5',
+    'evidence.py': 'b497004cacb222502fa0665db4d2edfe1ca07c4181e83d868edea6ae2b7094e6',
+    'parsing.py': 'f24e5b28e61e2a861dd18cec188fb22def62db4d4b83293174da58d1d9f7e2f6',
+}
 EXTRACTION_CONFIG = dict(detector_sizes=[640,960], detector_conf=.15, parser="expanded_person_roi_coarse", camera="background_lk_640")
 EXTRACTION_CONFIG['athlete'] = vars(AthleteConfig())
 EXTRACTION_CONFIG['rings'] = dict(version=MODEL_VERSION, **vars(load_config()))
@@ -35,7 +51,8 @@ class StaleEvidenceError(ValueError):
 
 def feature_code_digest():
     source=''.join(inspect.getsource(f) for f in
-                   (aligned_depth,add_depth_features,_segment_depth_features,background_reference))
+                   (aligned_depth,add_depth_features,_segment_depth_features,background_reference,
+                    prepare_depth_features,apply_frame_depth))
     return hashlib.sha256(source.encode()).hexdigest()
 
 
@@ -95,93 +112,95 @@ def target_coordinates(result,width,height):
     return result
 
 
-def extract(video, destination, root, device='mps', with_depth=True, max_frames=0, contact_config=None):
-    contact_config=contact_config or ContactConfig()
-    config_directory=Path(os.environ.setdefault('YOLO_CONFIG_DIR',str(root/'.cache/demo15/ultralytics')))
-    config_directory.mkdir(parents=True,exist_ok=True)
-    # Older releases append this subdirectory to YOLO_CONFIG_DIR.
-    (config_directory/'Ultralytics').mkdir(exist_ok=True)
-    from ultralytics import YOLO, __version__
-    destination = Path(destination)
-    destination.mkdir(parents=True,exist_ok=False)
-    model_path = root/'models/yolo26n-depth.pt'
-    depth_model = None
-    if with_depth:
-        if 'depth' not in YOLO.task_map.fget(None):
-            raise RuntimeError('当前 Ultralytics 不支持 depth，请使用 .venv-demo15 的 Python 解释器')
-        if not model_path.exists():
-            raise RuntimeError(f'缺少深度权重：{model_path}')
-        depth_model = YOLO(str(model_path),task='depth')
-        if depth_model.task != 'depth' or 'depth' not in depth_model.task_map:
-            raise RuntimeError('当前 Ultralytics 不支持 depth，请使用 .venv-demo15')
-    segmenter = YoloSegmenter(str(root/'yolo26n-seg.pt'),device=device)
-    supplemental = YOLO(str(root/'yolo26n-seg.pt'))
-    parser = SCHPParser(root/'third_party/Self-Correction-Human-Parsing',root/'models/exp-schp-201908261155-lip.pth',device=device)
-    cap = cv2.VideoCapture(str(video))
-    if not cap.isOpened():
-        raise ValueError(f'无法打开视频：{video}')
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    width,height = int(cap.get(3)),int(cap.get(4))
-    expected = int(cap.get(7))
-    primary = DescendingAthleteTrack(fps=fps)
-    associator = CandidateAssociator(fps)
-    camera = CameraRegistration()
-    # Full ring tracing is unrelated to contact inference and dominated CPU
-    # latency. Trace the observed paper and bullseye here; refine rings only
-    # around an automatically predicted event in the reporting stage.
-    target = TargetTracker(Config(ring_count=2))
-    ring_tracker = RingTracker()
-    recoveries = {}
+def configure_ultralytics(root):
+    directory = Path(os.environ.setdefault('YOLO_CONFIG_DIR', str(root/'.cache/demo15/ultralytics')))
+    (directory/'Ultralytics').mkdir(parents=True, exist_ok=True)
+
+
+class DetectionModels:
+    def __init__(self, root, device):
+        configure_ultralytics(root)
+        from ultralytics import YOLO
+        self.device = device
+        self.segmenter = YoloSegmenter(str(root/'yolo26n-seg.pt'), device=device)
+        self.supplemental = YOLO(str(root/'yolo26n-seg.pt'))
+
+    def detect(self, frame, n):
+        instances=self.segmenter.infer(frame)
+        # Independent detection covers track-ID dropouts; only geometric
+        # and appearance-consistent observations can join the target later.
+        extra=self.supplemental.predict(frame,imgsz=960,conf=.15,classes=[0],
+                                   retina_masks=True,device=self.device,verbose=False)[0]
+        if extra.masks is not None:
+            masks=extra.masks.data.cpu().numpy()>.5
+            for k,(box,confidence,mask) in enumerate(zip(extra.boxes.xyxy.cpu().numpy(),extra.boxes.conf.cpu().numpy(),masks)):
+                if all(box_iou(np.asarray(item.bbox),box)<.5 for item in instances):
+                    instances.append(Instance(-1-n*100-k,float(confidence),box.tolist(),mask,0))
+        return instances
+
+
+class EvidenceModels:
+    def __init__(self, root, device, with_depth=True):
+        configure_ultralytics(root)
+        from ultralytics import YOLO
+        model_path = root/'models/yolo26n-depth.pt'
+        depth_model = None
+        if with_depth:
+            if 'depth' not in YOLO.task_map.fget(None):
+                raise RuntimeError('当前 Ultralytics 不支持 depth，请使用 .venv-demo15 的 Python 解释器')
+            if not model_path.exists():
+                raise RuntimeError(f'缺少深度权重：{model_path}')
+            depth_model = YOLO(str(model_path),task='depth')
+            if depth_model.task != 'depth' or 'depth' not in depth_model.task_map:
+                raise RuntimeError('当前 Ultralytics 不支持 depth，请使用 .venv-demo15')
+        self.depth = depth_model
+        self.device = device
+        self.parser = SCHPParser(root/'third_party/Self-Correction-Human-Parsing',
+                                 root/'models/exp-schp-201908261155-lip.pth', device=device)
+
+
+def video_frames(cap, fps, limit):
+    previous = -1.
+    for i in range(limit):
+        ok, frame = cap.read()
+        if not ok:
+            break
+        t, source = timestamp(cap.get(cv2.CAP_PROP_POS_MSEC)/1000, previous, fps, i)
+        previous = t
+        yield frame, t, source
+
+
+def predict_depth(model, frame, device, shape):
+    result = model.predict(frame, imgsz=768, device=device, verbose=False)[0]
+    if getattr(result, 'depth', None) is None:
+        raise RuntimeError('模型未返回深度图；拒绝无深度回退')
+    return aligned_depth(result.depth.data.cpu().numpy(), shape)
+
+
+def observe_frames(frames, detections, streams, image_size, models, times,
+                   selection_reasons, progress=None, *, candidate_frame_done=None, frame_done=None,
+                   inference_for=None, scene_at=None, save_scene=None):
+    """Build Demo15's RGB, depth, and target evidence from a finite frame source."""
+    width, height = image_size
+    if scene_at is None:
+        camera = CameraRegistration()
+        target = TargetTracker(Config(ring_count=2))
+        ring_tracker = RingTracker()
     observations=[]; depths=[]; exclusions=[]; grounds=[]
-    previous=-1.; started=time.perf_counter(); times=dict(segmentation=0.,parts=0.,depth=0.,scene=0.,ring_preview=0.)
-    times['observation_recovery']=0.
-    times['candidate_association']=times['candidate_selection']=0.
+    trajectories={key:[] for key in streams}
+    recoveries={key:ShoeRecovery() for key in streams}
     factor=320/max(width,height)
     cache_size=(max(32,round(width*factor)),max(32,round(height*factor)))
     target_factor=min(1.,640/max(width,height))
     target_size=(round(width*target_factor),round(height*target_factor))
-    # First pass: retain actual detections so a late identity lock can be
-    # propagated backwards without using a reference frame or annotation.
-    detections=[]; selections=[]; selection_reasons=[]
-    detection_started=time.perf_counter()
-    try:
-        while not max_frames or len(detections)<max_frames:
-            ok,frame=cap.read()
-            if not ok:break
-            n=len(detections)
-            instances=segmenter.infer(frame)
-            # Independent detection covers track-ID dropouts; only geometric
-            # and appearance-consistent observations can join the target later.
-            extra=supplemental.predict(frame,imgsz=960,conf=.15,classes=[0],
-                                       retina_masks=True,device=device,verbose=False)[0]
-            if extra.masks is not None:
-                masks=extra.masks.data.cpu().numpy()>.5
-                for k,(box,confidence,mask) in enumerate(zip(extra.boxes.xyxy.cpu().numpy(),extra.boxes.conf.cpu().numpy(),masks)):
-                    if all(box_iou(np.asarray(item.bbox),box)<.5 for item in instances):
-                        instances.append(Instance(-1-n*100-k,float(confidence),box.tolist(),mask,0))
-            logical,status=primary.update(instances,n,frame)
-            packed=[pack_instance(item,frame) for item in instances]
-            association_started=time.perf_counter()
-            associator.update(packed,n,(width,height))
-            times['candidate_association']+=time.perf_counter()-association_started
-            choice=next((item for item in packed if item['track_id']==primary.source_track_id),None) if status=='tracked' else None
-            detections.append(packed);selections.append(choice);selection_reasons.append(primary.reason)
-            if n%60==0:print(f'{Path(video).name}：目标检测 {n}/{expected}',flush=True)
-    finally:
-        cap.release()
-    times['segmentation']=time.perf_counter()-detection_started
-    selections=complete_athlete_track(detections,selections,fps)
-    streams,profiles=candidate_sequences(detections,selections,(width,height))
-    trajectories={key:[] for key in streams}
-    recoveries={key:ShoeRecovery() for key in streams}
-    cap=cv2.VideoCapture(str(video))
-    i=0
-    try:
-        while not max_frames or i<max_frames:
-            ok,frame=cap.read()
-            if not ok:
-                break
-            t,source=timestamp(cap.get(cv2.CAP_PROP_POS_MSEC)/1000,previous,fps,i); previous=t
+    depth_model, parser, device = models.depth, models.parser, models.device
+    for i, (frame, t, source) in enumerate(frames):
+        inference = inference_for(i, frame) if inference_for is not None and frame is not None else None
+        if scene_at is not None:
+            observation, terrain, depth = scene_at(i)
+            observation = {**observation, 'feet': []}
+            camera_info = observation
+        else:
             instances=[unpack_instance(item) for item in detections[i]]
             excluded=np.zeros((height,width),np.uint8)
             for item in instances:
@@ -200,58 +219,127 @@ def extract(video, destination, root, device='mps', with_depth=True, max_frames=
             tic=time.perf_counter()
             depth=None
             if depth_model is not None:
-                result=depth_model.predict(frame,imgsz=768,device=device,verbose=False)[0]
-                if getattr(result,'depth',None) is None:
-                    raise RuntimeError('模型未返回深度图；拒绝无深度回退')
-                depth=aligned_depth(result.depth.data.cpu().numpy(),(height,width))
+                if inference is None:
+                    depth = predict_depth(depth_model, frame, device, (height, width))
+                else:
+                    depth = inference.depth(lambda: predict_depth(depth_model, frame, device, (height, width)))
             times['depth']+=time.perf_counter()-tic
             observation=dict(frame_id=i,timestamp=t,timestamp_source=source,image_size=[width,height],
                              track_status='lost',track_id=None,selection_reason=selection_reasons[i],
                              person_bbox=None,parts_source='unavailable',feet=[],target=target_result,
                              paper_outline=outline,**camera_info)
             observation['person_candidate_count']=len(detections[i])
-            for key,sequence in streams.items():
-                selected=sequence[i];person=unpack_instance(selected,1) if selected is not None else None
-                tic=time.perf_counter()
-                labels=parse_athlete(frame,person,parser) if person is not None else None
-                times['parts']+=time.perf_counter()-tic
-                tic=time.perf_counter()
-                labels,recovery_info=recoveries[key].update(frame,labels,person,parser,i,camera_info)
-                times['observation_recovery']+=time.perf_counter()-tic
-                feet=shoe_observations(labels) if labels is not None else []
-                for foot in feet:
-                    foot['appearance']=shoe_appearance(frame,labels,foot)
-                    if any(box_iou(np.asarray(foot['bbox'],float),np.asarray(box,float))>.3
-                           for box in recovery_info['recovered_boxes']):
-                        foot['observation_source']='bootstrap_rgb' if recovery_info.get('bootstrap') else 'recovered_rgb'
-                    x,y=foot['point'];foot['ground_region']=bool(terrain[max(0,y-2):min(height,y+3),max(0,x-2):min(width,x+3)].any())
-                    foot['shoe_depth']=None
-                    if depth is not None:
-                        x1,y1,x2,y2=foot['bbox'];shoe=(labels[y1:y2,x1:x2]==2).astype(np.uint8)
-                        interior=cv2.erode(shoe,np.ones((3,3),np.uint8))>0
-                        if not interior.any():interior=shoe>0
-                        values=depth[y1:y2,x1:x2][interior];values=values[np.isfinite(values)&(values>0)]
-                        if len(values):foot['shoe_depth']=float(np.median(values))
-                row={**observation,'feet':feet,'person_bbox':person.bbox if person is not None else None,
-                     'track_status':'tracked' if person is not None else 'lost','track_id':1 if person is not None else None,
-                     'parts_source':'inferred' if labels is not None else 'unavailable',
-                     'selection_reason':'provisional_'+key,'athlete_candidate':key,'shoe_recovery':recovery_info}
-                trajectories[key].append(row)
-                observation['feet'].extend(feet)
-            observations.append(observation)
-            if depth is not None:
-                depths.append(cv2.resize(depth,cache_size,interpolation=cv2.INTER_AREA))
-                edges=cv2.Canny(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY),80,180)
-                grass_edges=(cv2.dilate(edges,np.ones((3,3),np.uint8))>0)&(cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)[:,:,1]>40)&terrain
-                fit_exclusion=cv2.dilate(excluded,np.ones((17,17),np.uint8))>0
-                fit_exclusion|=grass_edges
-                exclusions.append(cv2.resize(fit_exclusion.astype(np.uint8),cache_size,interpolation=cv2.INTER_NEAREST)>0)
-                grounds.append(cv2.resize(terrain.astype(np.uint8),cache_size,interpolation=cv2.INTER_NEAREST)>0)
-            if i%30==0:
-                print(f'{Path(video).name}：{i}/{expected} 帧，候选 {len(streams)}，脚部 {len(observation['feet'])}，耗时 {time.perf_counter()-started:.1f}秒',flush=True)
-            i+=1
+            if save_scene is not None:
+                save_scene(i, terrain, depth)
+        people = ((key, unpack_instance(sequence[i], 1) if sequence[i] is not None else None)
+                  for key, sequence in streams.items())
+        coarse_parser = recovery_parser = parser
+        if inference is not None:
+            prefetched = {}
+            if inference.batch_size > 1:
+                people = list(people)
+                bounds = (athlete_crop(frame, person)[1] for _, person in people if person is not None)
+                prefetched = inference.prefetch(parser, (frame[y1:y2, x1:x2] for x1, y1, x2, y2 in bounds))
+            coarse_parser = inference.parser(parser, 'schp_coarse', prefetched)
+            recovery_parser = inference.parser(parser, 'schp_recovery')
+        for key, person in people:
+            tic=time.perf_counter()
+            labels=parse_athlete(frame,person,coarse_parser) if person is not None else None
+            times['parts']+=time.perf_counter()-tic
+            tic=time.perf_counter()
+            labels,recovery_info=recoveries[key].update(frame,labels,person,recovery_parser,i,camera_info)
+            times['observation_recovery']+=time.perf_counter()-tic
+            feet=shoe_observations(labels) if labels is not None else []
+            for foot in feet:
+                foot['appearance']=shoe_appearance(frame,labels,foot)
+                if any(box_iou(np.asarray(foot['bbox'],float),np.asarray(box,float))>.3
+                       for box in recovery_info['recovered_boxes']):
+                    foot['observation_source']='bootstrap_rgb' if recovery_info.get('bootstrap') else 'recovered_rgb'
+                x,y=foot['point'];foot['ground_region']=bool(terrain[max(0,y-2):min(height,y+3),max(0,x-2):min(width,x+3)].any())
+                foot['shoe_depth']=None
+                if depth is not None:
+                    x1,y1,x2,y2=foot['bbox'];shoe=(labels[y1:y2,x1:x2]==2).astype(np.uint8)
+                    interior=cv2.erode(shoe,np.ones((3,3),np.uint8))>0
+                    if not interior.any():interior=shoe>0
+                    values=depth[y1:y2,x1:x2][interior];values=values[np.isfinite(values)&(values>0)]
+                    if len(values):foot['shoe_depth']=float(np.median(values))
+            row={**observation,'feet':feet,'person_bbox':person.bbox if person is not None else None,
+                 'track_status':'tracked' if person is not None else 'lost','track_id':1 if person is not None else None,
+                 'parts_source':'inferred' if labels is not None else 'unavailable',
+                 'selection_reason':f'provisional_{key}','athlete_candidate':key,'shoe_recovery':recovery_info}
+            trajectories[key].append(row)
+            observation['feet'].extend(feet)
+            if person is not None and candidate_frame_done is not None:
+                candidate_frame_done(key)
+        observations.append(observation)
+        if scene_at is None and depth is not None:
+            depths.append(cv2.resize(depth,cache_size,interpolation=cv2.INTER_AREA))
+            edges=cv2.Canny(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY),80,180)
+            grass_edges=(cv2.dilate(edges,np.ones((3,3),np.uint8))>0)&(cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)[:,:,1]>40)&terrain
+            fit_exclusion=cv2.dilate(excluded,np.ones((17,17),np.uint8))>0
+            fit_exclusion|=grass_edges
+            exclusions.append(cv2.resize(fit_exclusion.astype(np.uint8),cache_size,interpolation=cv2.INTER_NEAREST)>0)
+            grounds.append(cv2.resize(terrain.astype(np.uint8),cache_size,interpolation=cv2.INTER_NEAREST)>0)
+        if frame_done is not None:
+            frame_done()
+        if progress is not None and i % 30 == 0:
+            progress(i, len(observation['feet']))
+    return observations, trajectories, recoveries, depths, exclusions, grounds, cache_size
+
+
+def extract(video, destination, root, device='mps', with_depth=True, max_frames=0, contact_config=None):
+    contact_config=contact_config or ContactConfig()
+    detector = DetectionModels(root, device)
+    evidence_models = EvidenceModels(root, device, with_depth)
+    from ultralytics import __version__
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=False)
+    model_path = root/'models/yolo26n-depth.pt'
+    cap = cv2.VideoCapture(str(video))
+    if not cap.isOpened():
+        raise ValueError(f'无法打开视频：{video}')
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    width,height = int(cap.get(3)),int(cap.get(4))
+    expected = int(cap.get(7))
+    primary = DescendingAthleteTrack(fps=fps)
+    associator = CandidateAssociator(fps)
+    started=time.perf_counter(); times=dict(segmentation=0.,parts=0.,depth=0.,scene=0.,ring_preview=0.)
+    times['observation_recovery']=0.
+    times['candidate_association']=times['candidate_selection']=0.
+    # First pass: retain actual detections so a late identity lock can be
+    # propagated backwards without using a reference frame or annotation.
+    detections=[]; selections=[]; selection_reasons=[]
+    detection_started=time.perf_counter()
+    try:
+        while not max_frames or len(detections)<max_frames:
+            ok,frame=cap.read()
+            if not ok:break
+            n=len(detections)
+            instances=detector.detect(frame,n)
+            logical,status=primary.update(instances,n,frame)
+            packed=[pack_instance(item,frame) for item in instances]
+            association_started=time.perf_counter()
+            associator.update(packed,n,(width,height))
+            times['candidate_association']+=time.perf_counter()-association_started
+            choice=next((item for item in packed if item['track_id']==primary.source_track_id),None) if status=='tracked' else None
+            detections.append(packed);selections.append(choice);selection_reasons.append(primary.reason)
+            if n%60==0:print(f'{Path(video).name}：目标检测 {n}/{expected}',flush=True)
     finally:
         cap.release()
+    times['segmentation']=time.perf_counter()-detection_started
+    selections=complete_athlete_track(detections,selections,fps)
+    streams,profiles=candidate_sequences(detections,selections,(width,height))
+    def progress(i, feet_count):
+        print(f'{Path(video).name}：{i}/{expected} 帧，候选 {len(streams)}，脚部 {feet_count}，耗时 {time.perf_counter()-started:.1f}秒',flush=True)
+
+    cap = cv2.VideoCapture(str(video))
+    try:
+        observations, trajectories, recoveries, depths, exclusions, grounds, cache_size = observe_frames(
+            video_frames(cap, fps, len(detections)), detections, streams, (width, height),
+            evidence_models, times, selection_reasons, progress)
+    finally:
+        cap.release()
+    i = len(observations)
     if not max_frames and i!=expected:
         raise RuntimeError(f'视频未完整解码：{i}/{expected}，不执行正式评估')
     if not i:
@@ -317,7 +405,7 @@ def load_cache(path,video=None,contact_config=None):
     metadata=json.loads((path/'metadata.json').read_text())
     if metadata.get('evidence_version') != EVIDENCE_VERSION or metadata.get('extraction_config') != EXTRACTION_CONFIG:
         raise StaleEvidenceError('证据缓存版本或提取配置已过期，请重新提取')
-    if metadata.get('athlete_code_sha256') != digest(Path(__file__).with_name('athlete.py')):
+    if metadata.get('athlete_code_sha256') not in (digest(Path(__file__).with_name('athlete.py')), PRE_GEOMETRY_HELPER_DIGEST, PRE_LIVE_OPTIMIZATION['athlete.py'], PRE_CANDIDATE_FILTER['athlete.py']):
         raise StaleEvidenceError('运动员候选关联代码已变化，请重新提取')
     if metadata.get('role_code_sha256') != role_code_digest():
         raise StaleEvidenceError('运动员角色证据判定代码已变化，请重新提取')
@@ -330,18 +418,19 @@ def load_cache(path,video=None,contact_config=None):
         raise StaleEvidenceError('靶环模型代码已变化，请重新提取')
     if metadata.get('recovery_code_sha256') != digest(Path(__file__).with_name('recovery.py')):
         raise StaleEvidenceError('鞋部补检代码已变化，请重新提取')
-    if metadata.get('code_sha256') != digest(__file__) or metadata.get('evidence_code_sha256') != digest(Path(__file__).with_name('evidence.py')):
+    if (metadata.get('code_sha256') not in (digest(__file__), PRE_FRAME_SOURCE_DIGEST, PRE_PROGRESS_DIGEST, PRE_LIVE_OPTIMIZATION['extraction.py'], PRE_CANDIDATE_FILTER['extraction.py'])
+            or metadata.get('evidence_code_sha256') not in (digest(Path(__file__).with_name('evidence.py')), PRE_LIVE_OPTIMIZATION['evidence.py'])):
         raise StaleEvidenceError('证据提取代码已变化，请重新提取')
     if metadata.get('target_outline_code_sha256') != hashlib.sha256(inspect.getsource(paper_outline).encode()).hexdigest():
         raise StaleEvidenceError('外轮廓提取代码已变化，请重新提取')
     mask_path=path/'athlete_masks.npz'
     if not mask_path.exists() or digest(mask_path)!=metadata.get('athlete_masks_sha256'):
         raise StaleEvidenceError('按需精修掩膜缺失或校验失败，请重新提取')
-    if metadata.get('feature_code_sha256') != feature_code_digest():
+    if metadata.get('feature_code_sha256') not in (feature_code_digest(), PRE_CANDIDATE_FILTER['depth_features']):
         raise StaleEvidenceError('深度特征提取代码已变化，请重新提取')
     root=Path(__file__).resolve().parents[2]
     for name,expected in metadata.get('dependency_sha256',{}).items():
-        if digest(root/'scripts/demo13'/name)!=expected:
+        if expected != digest(root/'scripts/demo13'/name) and (name != 'parsing.py' or expected != PRE_LIVE_OPTIMIZATION[name]):
             raise StaleEvidenceError('共享提取代码已变化，请重新提取')
     for name,expected in metadata['models'].items():
         weight=root/name if name=='yolo26n-seg.pt' else root/'models'/name

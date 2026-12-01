@@ -111,12 +111,18 @@ def complete_athlete_track(detections, selections, fps):
     return selected
 
 
+def athlete_crop(frame, person):
+    h, w = frame.shape[:2]
+    x, y, bw, bh = bounds = cv2.boundingRect(person.mask.astype(np.uint8))
+    pad = max(8, round(max(bw, bh)*.12))
+    x1, y1, x2, y2 = max(0,x-pad), max(0,y-pad), min(w,x+bw+pad), min(h,y+bh+pad)
+    return bounds, (x1, y1, x2, y2)
+
+
 def parse_athlete(frame, person, parser, refine=False):
     """Parse actual RGB beyond the coarse person-mask edge, with bounded support."""
     h, w = frame.shape[:2]
-    x, y, bw, bh = cv2.boundingRect(person.mask.astype(np.uint8))
-    pad = max(8, round(max(bw, bh)*.12))
-    x1, y1, x2, y2 = max(0,x-pad), max(0,y-pad), min(w,x+bw+pad), min(h,y+bh+pad)
+    (x, y, bw, bh), (x1, y1, x2, y2) = athlete_crop(frame, person)
     labels = np.zeros((h,w), np.uint8)
     labels[y1:y2,x1:x2] = parser.parse(frame[y1:y2,x1:x2])
     # Keep shoe pixels near the athlete, including feet missed by coarse YOLO.

@@ -21,6 +21,8 @@ class PoseDetectorConfig:
     model_name: str = "yolo11n-pose.pt"
     confidence_threshold: float = 0.25
     keypoint_confidence_threshold: float = 0.35
+    device: str | None = None
+    image_size: int | None = None
 
 
 class PoseDetector:
@@ -47,10 +49,16 @@ class PoseDetector:
 
     def detect_all(self, frame: np.ndarray) -> list[PoseDetection]:
         """Run pose inference and return all detected people sorted by confidence."""
+        options = {}
+        if self.config.device is not None:
+            options["device"] = self.config.device
+        if self.config.image_size is not None:
+            options["imgsz"] = self.config.image_size
         results = self.model.predict(
             source=frame,
             conf=self.config.confidence_threshold,
             verbose=False,
+            **options,
         )
         if not results:
             return []
@@ -62,16 +70,19 @@ class PoseDetector:
             return []
 
         confidences = boxes.conf.detach().cpu().numpy()
+        coordinates = boxes.xyxy.detach().cpu().numpy()
+        joints = keypoints.xy.detach().cpu().numpy()
+        joint_confidences = keypoints.conf
+        if joint_confidences is not None:
+            joint_confidences = joint_confidences.detach().cpu().numpy()
         detections: list[PoseDetection] = []
         for index in range(len(boxes)):
             confidence = float(confidences[index])
-            xyxy = boxes.xyxy[index].detach().cpu().numpy()
+            xyxy = coordinates[index]
             x1, y1, x2, y2 = [int(round(value)) for value in xyxy.tolist()]
 
-            keypoint_xy = keypoints.xy[index].detach().cpu().numpy()
-            keypoint_conf = None
-            if getattr(keypoints, "conf", None) is not None:
-                keypoint_conf = keypoints.conf[index].detach().cpu().numpy()
+            keypoint_xy = joints[index]
+            keypoint_conf = joint_confidences[index] if joint_confidences is not None else None
 
             foot_points = self._extract_foot_points(keypoint_xy, keypoint_conf)
             detections.append(

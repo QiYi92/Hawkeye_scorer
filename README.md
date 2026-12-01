@@ -164,6 +164,8 @@ Hawkeye_scorer/
 | `13` | 下降运动员实例分割跟踪 | [Demo13](docs/demo13.md) |
 | `14` | 实际变形的靶盘与靶环追踪 | [Demo14](docs/demo14.md) |
 | `15` | 深度辅助首次触地、落靶／脱靶及复核 | [Demo15](docs/demo15.md) |
+| `16` | RTSP 降落识别、Excel 计分及逐人标记视频 | [Demo16](docs/demo16.md) |
+| `17` | RTSP 实时降落跟踪和 OpenCV 预览 | [Demo17](docs/demo17.md) |
 
 `training_video/`、`training_video_mark/`、`output/`、模型权重、缓存及虚拟环境由 `.gitignore` 排除，上传仓库不会删除本地文件。需要在其他机器复现本地样例时，请另外准备对应视频与标注。
 
